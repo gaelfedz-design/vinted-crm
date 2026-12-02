@@ -117,6 +117,13 @@ body{background:#f5f5f7;color:#1d1d1f;font-family:-apple-system,BlinkMacSystemFo
 .pp{background:#f5f5f7;border-radius:10px;padding:10px 12px;margin-bottom:10px;display:flex;gap:16px;flex-wrap:wrap;}
 .ppi{display:flex;flex-direction:column;gap:2px;}
 .ppv{font-size:14px;font-weight:700;}
+.bolsillo{border-radius:16px;padding:20px;}
+.bv{background:linear-gradient(135deg,#1a1a2e,#16213e);color:#fff;}
+.bb{background:linear-gradient(135deg,#0d2137,#1a3a5c);color:#fff;}
+.bs{background:#f5f5f7;border:1px solid #e5e5ea;}
+.b-label{font-size:10px;font-weight:600;opacity:.6;text-transform:uppercase;letter-spacing:.5px;margin-bottom:8px;}
+.b-val{font-size:28px;font-weight:800;letter-spacing:-.5px;}
+.b-sub{font-size:11px;opacity:.6;margin-top:4px;}
 </style>
 </head>
 <body>
@@ -126,12 +133,12 @@ body{background:#f5f5f7;color:#1d1d1f;font-family:-apple-system,BlinkMacSystemFo
   </div>
 </div>
 <script type="text/babel">
-const {useState,useEffect,useCallback,useMemo}=React;
+const {useState,useEffect,useCallback,useMemo,useRef}=React;
 const TABS=["Dashboard","Ventas","Pedidos","Stock","Gastos","Caja","Cuentas","Alertas"];
 const ECATS=["Packaging","Transporte","Publicidad","Suscripciones","Otro"];
 const STOCK_MIN=30;
 const FB={apiKey:"AIzaSyDOXzUoalwy-nScM1TaHzGGQ7rnoPnquU4",authDomain:"vinted-crm-bd15e.firebaseapp.com",projectId:"vinted-crm-bd15e"};
-const IS={accounts:[{id:1,name:"Cuenta 1",phone:"",email:"",password:"",bank:"",desc:"",tag:""},{id:2,name:"Cuenta 2",phone:"",email:"",password:"",bank:"",desc:"",tag:""}],sales:[],stock:[],expenses:[],orders:[],caja:[],alertConfig:{low:5,urgent:2}};
+const IS={accounts:[{id:1,name:"Cuenta 1",phone:"",email:"",password:"",bank:"",desc:"",tag:""},{id:2,name:"Cuenta 2",phone:"",email:"",password:"",bank:"",desc:"",tag:""}],sales:[],stock:[],expenses:[],orders:[],caja:{vinted:0,banco:0,movimientos:[]},alertConfig:{low:5,urgent:2}};
 const STORAGE_KEY="vinted-crm-data-v2";
 let db=null;
 try{
@@ -157,55 +164,156 @@ const daysAgo=n=>{const d=new Date();d.setDate(d.getDate()-n);return d;};
 const startDay=d=>new Date(d.getFullYear(),d.getMonth(),d.getDate());
 const addDays=(d,n)=>{const x=new Date(d);x.setDate(x.getDate()+n);return x;};
 const inRange=(d,from,to)=>{const dd=parseDate(d);return dd>=from&&dd<to;};
+const BK="vinted-crm-backup-v2"; // copia local propia de ESTE CRM (el otro CRM usa otra clave)
+const DOC="data";                 // documento propio de ESTE CRM en Firestore
+const hasData=d=>!!d&&(["sales","stock","expenses","orders"].some(k=>Array.isArray(d[k])&&d[k].length>0)||(d.caja&&!Array.isArray(d.caja)&&(d.caja.movimientos||[]).length>0));
+// La caja antigua era una lista de movimientos: se conserva (marcada como apunte) dentro de la nueva estructura.
+function normalize(d){
+  const out={...IS,...(d||{})};
+  const c=out.caja;
+  if(Array.isArray(c)) out.caja={vinted:0,banco:0,movimientos:c.map(m=>({...m,nota:true}))};
+  else out.caja={...(c||{}),vinted:num(c&&c.vinted),banco:num(c&&c.banco),movimientos:Array.isArray(c&&c.movimientos)?c.movimientos:[]};
+  return out;
+}
+// Un cambio que dejaría una lista con menos de la mitad de elementos (y había 4 o más) se bloquea: sería un borrado masivo.
+function looksLikeWipe(before,after){
+  return ["accounts","sales","stock","expenses","orders"].some(k=>{const b=(before[k]||[]).length,a=(after[k]||[]).length;return b>=4&&a<b*0.5;});
+}
 const loadLocal=()=>{
-  try{return {...IS,...JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}")};}
-  catch{return IS;}
+  try{return normalize(JSON.parse(localStorage.getItem(STORAGE_KEY)||"{}"));}
+  catch{return normalize({});}
 };
 const saveLocal=data=>{
-  try{localStorage.setItem(STORAGE_KEY,JSON.stringify(data));}
-  catch(err){console.warn("No se pudo guardar localmente.",err);}
+  try{localStorage.setItem(STORAGE_KEY,JSON.stringify(data));}catch(err){console.warn("No se pudo guardar localmente.",err);}
+  try{if(hasData(data))localStorage.setItem(BK,JSON.stringify({at:new Date().toISOString(),data}));}catch{}
 };
+const loadBackup=()=>{try{const b=JSON.parse(localStorage.getItem(BK)||"null");return b&&hasData(b.data)?b:null;}catch{return null;}};
+
+class EB extends React.Component{
+  constructor(p){super(p);this.state={e:null};}
+  static getDerivedStateFromError(e){return{e};}
+  render(){
+    if(this.state.e)return <div className="card"><div className="empty">Algo falló al mostrar esta pestaña. <button className="btn bp bsm" onClick={()=>this.setState({e:null})}>Reintentar</button></div></div>;
+    return this.props.children;
+  }
+}
 
 function App(){
   const [st,setSt]=useState(()=>loadLocal());
   const [tab,setTab]=useState("Dashboard");
   const [sync,setSync]=useState("syncing");
+  const [cloudEmpty,setCloudEmpty]=useState(false);
+  const pending=useRef(0);      // escrituras en curso
+  const failed=useRef([]);      // cambios que no se pudieron guardar (se reintentan solos)
+  const blocked=useRef(false);  // la nube está vacía pero hay copia local: no se escribe hasta restaurar
+
   useEffect(()=>{
     if(!db){
       setSt(loadLocal());
       setSync("local");
       return;
     }
-    const u=db.collection("crm").doc("data").onSnapshot(snap=>{
-      const data=snap.exists?{...IS,...snap.data()}:loadLocal();
-      setSt(data);
-      saveLocal(data);
-      if(!snap.exists)db.collection("crm").doc("data").set(data).catch(()=>setSync("local"));
-      setSync("synced");
-    },()=>{
-      setSt(loadLocal());
-      setSync("local");
-    });
+    const ref=db.collection("crm").doc(DOC);
+    const u=ref.onSnapshot(snap=>{
+      if(!snap.exists){
+        const d=loadLocal(); setSt(d);
+        ref.set(d).catch(()=>setSync("error"));
+        setSync("synced"); return;
+      }
+      const d=normalize(snap.data());
+      const b=loadBackup();
+      if(!hasData(d)&&b){
+        // La nube llegó vacía pero este dispositivo tiene datos: NO se sobrescribe la copia local.
+        blocked.current=true; setCloudEmpty(true); setSt(normalize(b.data)); setSync("error"); return;
+      }
+      blocked.current=false; setCloudEmpty(false);
+      if(pending.current>0||failed.current.length>0)return; // hay cambios propios sin confirmar: no pisarlos
+      setSt(d); saveLocal(d); setSync("synced");
+    },()=>setSync("error"));
     return()=>u();
   },[]);
-  const upd=useCallback(fn=>{
-    setSt(prev=>{
-      const ns=typeof fn==="function"?fn(prev||loadLocal()):fn;
-      saveLocal(ns);
-      setSync("syncing");
-      if(db){
-        db.collection("crm").doc("data").set(ns).then(()=>setSync("synced")).catch(()=>setSync("local"));
-      }else{
-        setSync("local");
+
+  const commit=useCallback((fn,attempt=0)=>{
+    if(!db)return Promise.resolve(typeof fn==="function"?fn(loadLocal()):fn);
+    const ref=db.collection("crm").doc(DOC);
+    const bref=db.collection("crm").doc("bk1_"+today()); // copia diaria propia de este CRM
+    return db.runTransaction(async tx=>{
+      const snap=await tx.get(ref);
+      const serverData=snap.exists?normalize(snap.data()):normalize({});
+      const bk=loadBackup();
+      if(!hasData(serverData)&&bk)throw new Error("cloud-empty");
+      const ns=typeof fn==="function"?fn(serverData):fn;
+      if(!ns||ns===serverData)return serverData;
+      if(looksLikeWipe(serverData,ns))throw new Error("wipe-guard");
+      if(hasData(serverData)){
+        const bs=await tx.get(bref);
+        if(!bs.exists)tx.set(bref,{at:new Date().toISOString(),data:JSON.stringify(serverData)});
       }
+      tx.set(ref,ns);
       return ns;
+    }).catch(err=>{
+      const m=String(err&&err.message);
+      if(m==="cloud-empty"||m==="wipe-guard")throw err;
+      if(attempt<3)return new Promise(r=>setTimeout(r,1500*Math.pow(2,attempt))).then(()=>commit(fn,attempt+1));
+      throw err;
     });
   },[]);
+
+  const upd=useCallback((fn,opts)=>{
+    if(blocked.current){alert("La nube está vacía y este dispositivo tiene una copia. Pulsa «Restaurar» en el aviso rojo antes de hacer cambios.");return Promise.resolve(null);}
+    if(!(opts&&opts.replay)){
+      // Cambio optimista en pantalla para que se sienta instantáneo.
+      setSt(prev=>{const ns=typeof fn==="function"?fn(prev):fn;saveLocal(ns);return ns;});
+    }
+    setSync("syncing");
+    pending.current++;
+    return commit(fn).then(ns=>{
+      pending.current--;
+      failed.current=failed.current.filter(f=>f!==fn);
+      if(pending.current===0&&failed.current.length===0){setSt(ns);saveLocal(ns);setSync(db?"synced":"local");}
+      return ns;
+    }).catch(err=>{
+      pending.current--;
+      const m=String(err&&err.message);
+      if(m==="cloud-empty"||m==="wipe-guard"){
+        setSync("error");
+        if(m==="wipe-guard")alert("Cambio bloqueado: borraría casi todos los datos de una lista. Si de verdad lo quieres, hazlo elemento a elemento.");
+        return null;
+      }
+      if(!failed.current.includes(fn))failed.current.push(fn); // se reintenta solo
+      setSync("error");
+      return null;
+    });
+  },[commit]);
+
+  // Reintentos automáticos de lo que no se pudo guardar (sin conexión, etc.)
+  useEffect(()=>{
+    const retry=()=>{
+      if(pending.current>0||failed.current.length===0||blocked.current)return;
+      failed.current.slice().forEach(fn=>upd(fn,{replay:true}));
+    };
+    const t=setInterval(retry,10000);
+    window.addEventListener("online",retry);
+    const bu=e=>{if(pending.current>0||failed.current.length>0){e.preventDefault();e.returnValue="";}};
+    window.addEventListener("beforeunload",bu);
+    return()=>{clearInterval(t);window.removeEventListener("online",retry);window.removeEventListener("beforeunload",bu);};
+  },[upd]);
+
+  const restoreCloud=()=>{
+    const b=loadBackup();if(!b||!db)return;
+    if(!window.confirm("Se va a escribir en la nube la copia guardada en este dispositivo ("+new Date(b.at).toLocaleString("es")+"). ¿Continuar?"))return;
+    db.collection("crm").doc(DOC).set(normalize(b.data)).then(()=>{blocked.current=false;setCloudEmpty(false);setSync("synced");}).catch(()=>alert("No se pudo restaurar. Revisa la conexión."));
+  };
+  const exportJson=()=>{
+    const blob=new Blob([JSON.stringify(st,null,2)],{type:"application/json"});
+    const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download="vinted-crm-1-copia-"+today()+".json";a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  };
   const stock=st.stock||[];
   const sales=st.sales||[];
   const orders=st.orders||[];
   const expenses=st.expenses||[];
-  const caja=st.caja||[];
+  const caja=st.caja&&!Array.isArray(st.caja)?st.caja:{vinted:0,banco:0,movimientos:[]};
 
   // Enrich sales - coste desde stock por id o modelo+talla
   const se=useMemo(()=>sales.map(s=>{
@@ -285,9 +393,8 @@ function App(){
   const stockAlert=totalUnits<STOCK_MIN;
   const stockVal=stock.reduce((a,i)=>a+int(i.qty)*num(i.cost),0);
   const pendAmt=oe.filter(o=>o.status==="pendiente").reduce((a,o)=>a+num(o.revenue),0);
-  const cajaSaldo=caja.reduce((a,c)=>a+(c.type==="entrada"?num(c.amount):-num(c.amount)),0);
-  const cajaIn=caja.filter(c=>c.type==="entrada").reduce((a,c)=>a+num(c.amount),0);
-  const cajaOut=caja.filter(c=>c.type==="salida").reduce((a,c)=>a+num(c.amount),0);
+  const cajaSaldo=num(caja.vinted)+num(caja.banco);
+  const patrimonio=cajaSaldo+stockVal;
 
   const accStats=(st.accounts||[]).map(acc=>{
     const as=se.filter(s=>s.accountId===acc.id);
@@ -308,29 +415,62 @@ function App(){
     return{lbl,rev};
   });
 
-  const p={st,upd,se,oe,accStats,topM,stock,expenses,caja,stockAlert,totalUnits,totalRev,totalCost,totalProfit,totalExp,totalNet,avgM,todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,weekProfit,lastWeekProfit,monthProfit,lastMonthProfit,weekNet,monthNet,stockVal,pendAmt,cajaSaldo,cajaIn,cajaOut,dailySales,totalSalesRev,totalOrdersRev};
+  const p={st,upd,se,oe,accStats,topM,stock,expenses,caja,stockAlert,totalUnits,totalRev,totalCost,totalProfit,totalExp,totalNet,avgM,todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,weekProfit,lastWeekProfit,monthProfit,lastMonthProfit,weekNet,monthNet,stockVal,pendAmt,cajaSaldo,patrimonio,dailySales,totalSalesRev,totalOrdersRev};
 
   return(
     <div className="app">
       <div className="hdr">
         <div><div className="lt">Vinted CRM</div><div className="ls">Panel de control</div></div>
         <div className="hdr-r">
-          <div className={"sd "+sync}/>
+          <button className="btn bsm" onClick={exportJson}>Descargar copia</button>
+          <div className={"sd "+sync} title={sync==="error"?"No guardado en la nube":sync==="syncing"?"Guardando...":"Guardado"}/>
           {stockAlert&&<div className="pl plr">Reponer stock</div>}
           {oe.filter(o=>o.status==="pendiente").length>0&&<div className="pl ply">{oe.filter(o=>o.status==="pendiente").length} pendiente{oe.filter(o=>o.status==="pendiente").length>1?"s":""}</div>}
         </div>
       </div>
+      {cloudEmpty&&<div style={{background:"#ff3b30",color:"#fff",padding:"10px 16px",fontSize:13}}>La nube aparece vacía pero este dispositivo tiene una copia de tus datos. No se guardará nada hasta restaurarla. <button className="btn bsm" style={{marginLeft:8}} onClick={restoreCloud}>Restaurar</button></div>}
+      {!cloudEmpty&&sync==="error"&&<div style={{background:"#ff9500",color:"#fff",padding:"10px 16px",fontSize:13}}>No se ha podido guardar en la nube. Tus cambios siguen en este dispositivo y se reintentan solos; no cierres la página hasta que el punto se ponga verde.</div>}
       <div className="nav">{TABS.map(t=><button key={t} className={"nb"+(tab===t?" active":"")} onClick={()=>setTab(t)}>{t}</button>)}</div>
       <div className="con">
-        {tab==="Dashboard"&&<Dash {...p}/>}
-        {tab==="Ventas"&&<Ventas {...p}/>}
-        {tab==="Pedidos"&&<Pedidos {...p}/>}
-        {tab==="Stock"&&<Stock {...p}/>}
-        {tab==="Gastos"&&<Gastos {...p}/>}
-        {tab==="Caja"&&<Caja {...p}/>}
-        {tab==="Cuentas"&&<Cuentas {...p}/>}
-        {tab==="Alertas"&&<Alertas {...p}/>}
+        {tab==="Dashboard"&&<EB key="Dashboard"><Dash {...p}/></EB>}
+        {tab==="Ventas"&&<EB key="Ventas"><Ventas {...p}/></EB>}
+        {tab==="Pedidos"&&<EB key="Pedidos"><Pedidos {...p}/></EB>}
+        {tab==="Stock"&&<EB key="Stock"><Stock {...p}/></EB>}
+        {tab==="Gastos"&&<EB key="Gastos"><Gastos {...p}/></EB>}
+        {tab==="Caja"&&<EB key="Caja"><Caja {...p}/></EB>}
+        {tab==="Cuentas"&&<EB key="Cuentas"><Cuentas {...p}/></EB>}
+        {tab==="Alertas"&&<EB key="Alertas"><Alertas {...p}/></EB>}
       </div>
+    </div>
+  );
+}
+
+const MES=["Enero","Febrero","Marzo","Abril","Mayo","Junio","Julio","Agosto","Septiembre","Octubre","Noviembre","Diciembre"];
+const ym=d=>{const p=parseDate(d);return(p instanceof Date&&!isNaN(p))?p.getFullYear()+"-"+String(p.getMonth()+1).padStart(2,"0"):null;};
+const ymLabel=k=>{const[y,m]=k.split("-");return MES[+m-1]+" "+y;};
+const curYM=()=>ym(today());
+function MonthChips({keys,value,onChange,withAll=true}){
+  const chip=(k,label)=>{const on=value===k;return <button key={k||"all"} style={{padding:"4px 10px",borderRadius:20,border:"1px solid "+(on?"#1d1d1f":"#e5e5ea"),background:on?"#1d1d1f":"#fff",color:on?"#fff":"#86868b",fontSize:11,cursor:"pointer",fontFamily:"inherit"}} onClick={()=>onChange(k)}>{label}</button>;};
+  return <div style={{display:"flex",gap:6,flexWrap:"wrap",marginBottom:12}}>{withAll&&chip("","Todos")}{keys.map(k=>chip(k,ymLabel(k)))}</div>;
+}
+const monthKeys=(lists)=>{const set=new Set([curYM()]);lists.forEach(l=>(l||[]).forEach(x=>{const k=ym(x.date);if(k)set.add(k);}));return[...set].sort().reverse();};
+function MonthlySummary({se,oe,expenses}){
+  const rows={};
+  const R=k=>rows[k]||(rows[k]={n:0,rev:0,profit:0,exp:0});
+  se.forEach(x=>{const k=ym(x.date);if(!k)return;const r=R(k);r.n++;r.rev+=num(x.price);r.profit+=num(x.profit);});
+  oe.forEach(x=>{const k=ym(x.date);if(!k)return;const r=R(k);r.n++;r.rev+=num(x.revenue);r.profit+=num(x.profit);});
+  (expenses||[]).forEach(x=>{const k=ym(x.date);if(!k)return;R(k).exp+=num(x.amount);});
+  const keys=Object.keys(rows).sort().reverse();
+  if(keys.length===0)return null;
+  return(
+    <div>
+      <div className="sec">Resumen por meses</div>
+      <div className="card"><div className="tw"><table className="tbl">
+        <thead><tr><th>Mes</th><th>Operaciones</th><th>Facturación</th><th>Beneficio bruto</th><th>Gastos</th><th>Beneficio neto</th></tr></thead>
+        <tbody>{keys.map(k=>{const r=rows[k];const net=r.profit-r.exp;return <tr key={k}>
+          <td style={{fontWeight:600}}>{ymLabel(k)}</td><td>{r.n}</td><td>{f(r.rev)}</td><td>{f(r.profit)}</td><td style={{color:"#ff3b30"}}>{f(r.exp)}</td>
+          <td><span className={"badge "+(net>=0?"bgg":"bgr")}>{f(net)}</span></td></tr>;})}</tbody>
+      </table></div></div>
     </div>
   );
 }
@@ -386,7 +526,7 @@ function LineChart({data,color="#007aff"}){
 }
 
 /* ── DASHBOARD ── */
-function Dash({todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,weekProfit,lastWeekProfit,monthProfit,lastMonthProfit,weekNet,monthNet,totalRev,totalCost,totalProfit,totalExp,totalNet,avgM,se,oe,accStats,topM,stockAlert,totalUnits,stockVal,cajaSaldo,pendAmt,dailySales,totalSalesRev,totalOrdersRev}){
+function Dash({todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,weekProfit,lastWeekProfit,monthProfit,lastMonthProfit,weekNet,monthNet,totalRev,totalCost,totalProfit,totalExp,totalNet,avgM,se,oe,accStats,topM,stockAlert,totalUnits,stockVal,cajaSaldo,pendAmt,dailySales,totalSalesRev,totalOrdersRev,expenses}){
   const mr=accStats[0]?.revenue||1,mm=topM[0]?.[1]?.revenue||1;
   return(
     <div>
@@ -409,7 +549,7 @@ function Dash({todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,w
         <div className="card" style={{border:"1px solid "+(cajaSaldo>=0?"#c8f0d8":"#ffd5d5")}}>
           <div className="kl">Saldo caja</div>
           <div className={"kv "+(cajaSaldo>=0?"cg":"cr")}>{f(cajaSaldo)}</div>
-          <div className="ks">{pendAmt>0?`+${f(pendAmt)} por cobrar`:""}</div>
+          <div className="ks">{pendAmt>0?`+${f(pendAmt)} por cobrar`:"Vinted + banco"}</div>
         </div>
         <div className="card" style={{border:stockAlert?"1px solid #ffd5d5":""}}>
           <div className="kl">Stock disponible</div>
@@ -526,6 +666,8 @@ function Dash({todayRev,yesterdayRev,weekRev,lastWeekRev,monthRev,lastMonthRev,w
         </div>
       </div>
 
+      <MonthlySummary se={se} oe={oe} expenses={expenses}/>
+
       {stockAlert&&<div className="ab abr" style={{marginTop:10}}><div><div className="abt cr">Hacer pedido</div><div className="abm">{totalUnits} uds totales (mínimo {STOCK_MIN})</div></div></div>}
     </div>
   );
@@ -541,21 +683,44 @@ function Ventas({st,upd,se,stock}){
   const opts=stock.map(i=>({id:i.id,label:`${i.model} — ${i.size}`,model:i.model,size:i.size,cost:i.cost,qty:i.qty}));
   const sel=opts.find(o=>o.id===Number(form.sid));
   const prev=sel&&form.price?num(form.price)-num(sel.cost):null;
+  const busy=useRef(false);
+  const [mk,setMk]=useState(curYM());
   const add=()=>{
+    if(busy.current)return;
+    if(!sel&&form.sid){alert("Este artículo ya no está disponible (sin stock). Elige otro.");return;}
     if(!sel||!form.price)return;
     if(int(sel.qty)<=0){alert("Sin stock disponible.");return;}
     const price=num(form.price);
     if(!Number.isFinite(price)||price<0){alert("Introduce un precio válido.");return;}
-    const s={id:Date.now(),stockItemId:sel.id,model:sel.model,size:sel.size,cost:num(sel.cost),price,accountId:Number(form.aid),date:form.date,channel:"vinted"};
-    upd(x=>({...x,sales:[s,...(x.sales||[])],stock:(x.stock||[]).map(i=>i.id===sel.id?{...i,qty:Math.max(0,int(i.qty)-1)}:i)}));
-    setForm(blank);
+    const aid=Number(form.aid)||(st.accounts||[])[0]?.id;
+    if(!aid){alert("Primero crea una cuenta en la pestaña Cuentas.");return;}
+    const s={id:Date.now(),stockItemId:sel.id,model:sel.model,size:sel.size,cost:num(sel.cost),price,accountId:aid,date:form.date||today(),channel:"vinted"};
+    busy.current=true;
+    upd(x=>{
+      // Se comprueba contra los datos más recientes de la nube (no la copia de esta pantalla):
+      // dos ventas simultáneas de la última unidad no pueden registrarse las dos.
+      if((x.sales||[]).some(v=>v.id===s.id))return x;
+      const l=(x.stock||[]).find(i=>i.id===sel.id);
+      if(!l||int(l.qty)<=0)return x;
+      return {...x,sales:[s,...(x.sales||[])],stock:(x.stock||[]).map(i=>i.id===sel.id?{...i,qty:Math.max(0,int(i.qty)-1)}:i)};
+    }).then(ns=>{
+      busy.current=false;
+      if(ns&&!(ns.sales||[]).some(v=>v.id===s.id))alert("La venta NO se ha registrado: ya no queda stock de este artículo (puede haberlo vendido otro dispositivo).");
+    });
+    setForm({...blank,date:today()});
   };
-  const del=sale=>upd(x=>({
-    ...x,
-    sales:(x.sales||[]).filter(v=>v.id!==sale.id),
-    stock:(x.stock||[]).map(i=>i.id===sale.stockItemId?{...i,qty:int(i.qty)+1}:i)
-  }));
-  const filtered=se.filter(s=>!filter||s.model?.toLowerCase().includes(filter.toLowerCase()));
+  const del=sale=>{
+    if(!window.confirm("¿Eliminar esta venta? Se devolverá 1 unidad al stock."))return;
+    upd(x=>{
+      if(!(x.sales||[]).some(v=>v.id===sale.id))return x; // ya borrada: no devolver stock dos veces
+      const st2=x.stock||[];
+      const tid=st2.some(i=>i.id===sale.stockItemId)?sale.stockItemId:(st2.find(i=>i.model===sale.model&&i.size===sale.size)||{}).id;
+      return {...x,sales:(x.sales||[]).filter(v=>v.id!==sale.id),stock:st2.map(i=>i.id===tid?{...i,qty:int(i.qty)+1}:i)};
+    });
+  };
+  const mkeys=monthKeys([se]);
+  const filtered=se.filter(s=>(!filter||String(s.model||"").toLowerCase().includes(filter.toLowerCase()))&&(!mk||ym(s.date)===mk));
+  const mTot={n:filtered.length,rev:filtered.reduce((a,x)=>a+num(x.price),0),profit:filtered.reduce((a,x)=>a+num(x.profit),0)};
   return(
     <div>
       <div className="sec">Registrar venta</div>
@@ -590,6 +755,8 @@ function Ventas({st,upd,se,stock}){
         <div className="sec" style={{margin:0}}>Historial ({filtered.length})</div>
         <input className="fi" style={{width:160}} placeholder="Buscar..." value={filter} onChange={e=>setFilter(e.target.value)}/>
       </div>
+      <MonthChips keys={mkeys} value={mk} onChange={setMk}/>
+      <div className="card" style={{marginBottom:10,padding:"10px 14px",fontSize:12,color:"#86868b"}}>{mk?ymLabel(mk):"Todos los meses"}: <b style={{color:"#1d1d1f"}}>{mTot.n} ventas</b> · facturación <b style={{color:"#1d1d1f"}}>{f(mTot.rev)}</b> · beneficio <b style={{color:"#34c759"}}>{f(mTot.profit)}</b></div>
       <div className="card"><div className="tw">
         {filtered.length===0?<div className="empty">Sin ventas</div>:
         <table className="tbl">
@@ -649,7 +816,7 @@ function Pedidos({st,upd,oe}){
     const revenue=num(form.revenue),cost=num(form.cost);
     if(revenue<0||cost<0){alert("Introduce importes válidos.");return;}
     const o={id:Date.now(),name:form.name,date:form.date,revenue,cost,status:form.status,notes:form.notes};
-    upd(x=>({...x,orders:[o,...(x.orders||[])]}));
+    upd(x=>(x.orders||[]).some(v=>v.id===o.id)?x:{...x,orders:[o,...(x.orders||[])]});
     setForm(blank);setShow(false);
   };
   const totalRev=oe.reduce((a,o)=>a+num(o.revenue),0);
@@ -760,14 +927,18 @@ function Stock({st,upd,stock,totalUnits,stockAlert,se=[]}){
     if(qty<0||cost<0||alertAt<0){alert("Introduce valores válidos.");return;}
     const e={model:form.model.trim(),size:form.size.trim(),qty,cost,alertAt};
     if(!eid){
-      const dup=stock.find(i=>(i.model||"").toLowerCase()===e.model.toLowerCase()&&(i.size||"").toLowerCase()===e.size.toLowerCase());
-      if(dup){
-        if(window.confirm(`"${e.model} — ${e.size}" ya existe (${dup.qty} uds). ¿Añadir ${e.qty} uds más?`)){
-          upd(x=>({...x,stock:(x.stock||[]).map(i=>i.id===dup.id?{...i,qty:int(i.qty)+e.qty}:i)}));
-          setForm({model:"",size:"",qty:"",cost:"",alertAt:""});return;
-        }else return;
-      }
-      upd(x=>({...x,stock:[...(x.stock||[]),{...e,id:Date.now()}]}));
+      const same=i=>String(i.model||"").trim().toLowerCase()===e.model.toLowerCase()&&String(i.size||"").trim().toLowerCase()===e.size.toLowerCase();
+      const dup=stock.find(same);
+      if(dup&&!window.confirm(`"${e.model} — ${e.size}" ya existe (${dup.qty} uds). ¿Añadir ${e.qty} uds más?`))return;
+      const nid=Date.now();
+      // Se aplica sobre los datos más recientes de la nube: si ya existe, suma unidades; si no, lo crea (sin duplicados).
+      upd(x=>{
+        const sk=x.stock||[];
+        if(sk.some(i=>i.id===nid))return x;
+        const d=sk.find(same);
+        if(d)return {...x,stock:sk.map(i=>i.id===d.id?{...i,qty:int(i.qty)+e.qty}:i)};
+        return {...x,stock:[...sk,{...e,id:nid}]};
+      });
     }else{
       upd(x=>({...x,stock:(x.stock||[]).map(i=>i.id===eid?{...i,...e}:i)}));setEid(null);
     }
@@ -800,7 +971,7 @@ function Stock({st,upd,stock,totalUnits,stockAlert,se=[]}){
     if(dup){
       upd(x=>({...x,stock:(x.stock||[]).map(i=>i.id===dup.id?{...i,qty:int(i.qty)+qty,cost:cost||num(i.cost),alertAt}:i)}));
     }else{
-      upd(x=>({...x,stock:[...(x.stock||[]),{id:Date.now(),model,size,qty,cost,alertAt}]}));
+      {const nid=Date.now();upd(x=>(x.stock||[]).some(i=>i.id===nid)?x:{...x,stock:[...(x.stock||[]),{id:nid,model,size,qty,cost,alertAt}]});}
     }
     setNewSize(v=>({...v,[model]:{size:"",qty:"",cost:"",alertAt:""}}));
     setOg(g=>({...g,[model]:true}));
@@ -950,9 +1121,13 @@ function Gastos({st,upd,totalExp}){
   const wa=daysAgo(7),ma=new Date(new Date().getFullYear(),new Date().getMonth(),1);
   const we=expenses.filter(e=>parseDate(e.date)>=wa).reduce((a,e)=>a+num(e.amount),0);
   const me=expenses.filter(e=>parseDate(e.date)>=ma).reduce((a,e)=>a+num(e.amount),0);
-  const bc=ECATS.map(cat=>({cat,total:expenses.filter(e=>e.category===cat).reduce((a,e)=>a+num(e.amount),0)})).filter(c=>c.total>0).sort((a,b)=>b.total-a.total);
+  const [mk,setMk]=useState(curYM());
+  const mkeys=monthKeys([expenses]);
+  const fil=expenses.filter(e=>!mk||ym(e.date)===mk);
+  const filTotal=fil.reduce((a,e)=>a+num(e.amount),0);
+  const bc=ECATS.map(cat=>({cat,total:fil.filter(e=>e.category===cat).reduce((a,e)=>a+num(e.amount),0)})).filter(c=>c.total>0).sort((a,b)=>b.total-a.total);
   const mc=bc[0]?.total||1;
-  const add=()=>{if(!form.desc||!form.amount)return;const amount=num(form.amount);if(amount<0){alert("Introduce un importe válido.");return;}upd(x=>({...x,expenses:[{...form,id:Date.now(),amount},...(x.expenses||[])]}));setForm(v=>({...v,desc:"",amount:""}));};
+  const add=()=>{if(!form.desc||!form.amount)return;const amount=num(form.amount);if(amount<=0){alert("Introduce un importe válido.");return;}{const nid=Date.now();const ne={...form,id:nid,amount,date:form.date||today()};upd(x=>(x.expenses||[]).some(v=>v.id===nid)?x:{...x,expenses:[ne,...(x.expenses||[])]});}setForm(v=>({...v,desc:"",amount:""}));};
   return(
     <div>
       <div className="g3" style={{marginBottom:14}}>
@@ -976,11 +1151,14 @@ function Gastos({st,upd,totalExp}){
         </div>
         <button className="btn bp" onClick={add}>Añadir gasto</button>
       </div>
+      <div className="sec">Ver por mes</div>
+      <MonthChips keys={mkeys} value={mk} onChange={setMk}/>
+      <div className="card" style={{marginBottom:14}}><div className="kl">Total {mk?ymLabel(mk):"todos los meses"}</div><div className="kv cr">{f(filTotal)}</div><div className="ks">{fil.length} gastos</div></div>
       {bc.length>0&&<><div className="sec">Por categoría</div><div className="card" style={{marginBottom:14}}>{bc.map(({cat,total})=><div key={cat} className="mr"><div className="ml">{cat}</div><div className="mt"><div className="mf" style={{width:`${(total/mc)*100}%`,background:"#ff3b30"}}/></div><div className="mv">{total.toFixed(0)}€</div></div>)}</div></>}
       <div className="sec">Historial</div>
-      <div className="card"><div className="tw">{expenses.length===0?<div className="empty">Sin gastos</div>:
+      <div className="card"><div className="tw">{fil.length===0?<div className="empty">Sin gastos en este mes</div>:
         <table className="tbl"><thead><tr><th>Fecha</th><th>Descripción</th><th>Categoría</th><th>Tipo</th><th>Importe</th><th></th></tr></thead>
-        <tbody>{expenses.map(e=><tr key={e.id}>
+        <tbody>{fil.map(e=><tr key={e.id}>
           <td style={{color:"#86868b"}}>{fd(e.date)}</td>
           <td style={{fontWeight:600}}>{e.desc}</td>
           <td><span className="tag">{e.category}</span></td>
@@ -994,53 +1172,106 @@ function Gastos({st,upd,totalExp}){
 }
 
 /* ── CAJA ── */
-function Caja({st,upd,cajaSaldo,cajaIn,cajaOut,stockVal,pendAmt}){
-  const [form,setForm]=useState({desc:"",type:"entrada",amount:"",date:today(),cat:"Venta Vinted"});
-  const caja=st.caja||[];
-  const CI=["Venta Vinted","Pedido directo","Inversión","Otro"],CO=["Compra stock","Gasto estructura","Retiro personal","Otro"];
-  const add=()=>{if(!form.desc||!form.amount)return;const amount=num(form.amount);if(amount<0){alert("Introduce un importe válido.");return;}upd(x=>({...x,caja:[{...form,id:Date.now(),amount},...(x.caja||[])]}));setForm(v=>({...v,desc:"",amount:""}));};
+function Caja({st,upd,caja,stockVal,patrimonio,pendAmt}){
+  const [form,setForm]=useState({desc:"",type:"retirada_vinted",amount:"",date:today()});
+  const [adjV,setAdjV]=useState("");
+  const [adjB,setAdjB]=useState("");
+  const movs=caja.movimientos||[];
+  const tipos={
+    retirada_vinted:{label:"Retirada Vinted → Banco"},
+    compra_stock:{label:"Compra de stock"},
+    gasto:{label:"Gasto estructura"},
+    ingreso_banco:{label:"Ingreso directo banco"},
+    retiro:{label:"Retiro personal"},
+  };
+  const reg=()=>{
+    if(!form.desc||!form.amount)return;
+    const amount=num(form.amount);
+    if(amount<=0)return;
+    const mov={id:Date.now(),desc:form.desc,type:form.type,amount,date:form.date||today()};
+    // Se calcula sobre los saldos más recientes de la nube, no sobre los de esta pantalla.
+    upd(x=>{
+      const c=x.caja&&!Array.isArray(x.caja)?x.caja:{vinted:0,banco:0,movimientos:[]};
+      if((c.movimientos||[]).some(v=>v.id===mov.id))return x;
+      let nv=num(c.vinted),nb=num(c.banco);
+      if(mov.type==="retirada_vinted"){nv=Math.max(0,nv-amount);nb+=amount;}
+      else if(mov.type==="compra_stock"||mov.type==="gasto"||mov.type==="retiro")nb=Math.max(0,nb-amount);
+      else if(mov.type==="ingreso_banco")nb+=amount;
+      return {...x,caja:{...c,vinted:nv,banco:nb,movimientos:[mov,...(c.movimientos||[])]}};
+    });
+    setForm(v=>({...v,desc:"",amount:""}));
+  };
   return(
     <div>
-      <div className="g4" style={{marginBottom:14}}>
-        <div className="card" style={{border:"1px solid "+(cajaSaldo>=0?"#c8f0d8":"#ffd5d5")}}><div className="kl">Saldo disponible</div><div className={"kv "+(cajaSaldo>=0?"cg":"cr")}>{f(cajaSaldo)}</div><div className="ks">dinero en caja</div></div>
-        <div className="card"><div className="kl">Entradas</div><div className="kv cg">{f(cajaIn)}</div></div>
-        <div className="card"><div className="kl">Salidas</div><div className="kv cr">{f(cajaOut)}</div></div>
-        <div className="card"><div className="kl">Stock inmovilizado</div><div className="kv cy">{f(stockVal)}</div><div className="ks">sin vender</div></div>
+      <div className="g3" style={{marginBottom:14}}>
+        <div className="bolsillo bv">
+          <div className="b-label">Saldo Vinted</div>
+          <div className="b-val">{f(caja.vinted)}</div>
+          <div className="b-sub">Retenido en la plataforma</div>
+        </div>
+        <div className="bolsillo bb">
+          <div className="b-label">Saldo banco</div>
+          <div className="b-val">{f(caja.banco)}</div>
+          <div className="b-sub">Dinero real disponible</div>
+        </div>
+        <div className="bolsillo bs">
+          <div className="b-label" style={{color:"#86868b"}}>Stock inmovilizado</div>
+          <div className="b-val cy">{f(stockVal)}</div>
+          <div className="b-sub" style={{color:"#86868b"}}>Valor a coste</div>
+        </div>
+      </div>
+      <div className="card" style={{marginBottom:14,background:"linear-gradient(135deg,#f0f7ff,#fff)"}}>
+        <div className="kl">Patrimonio total del negocio</div>
+        <div className="kv cb">{f(patrimonio)}</div>
+        <div className="ks">Vinted + Banco + Stock</div>
       </div>
       {pendAmt>0&&<div className="ab abb" style={{marginBottom:12}}><div><div className="abt cb">Por cobrar</div><div className="abm">{f(pendAmt)} en pedidos pendientes</div></div></div>}
+      <div className="sec">Actualizar saldos</div>
+      <div className="card" style={{marginBottom:14}}>
+        <div style={{fontSize:12,color:"#86868b",marginBottom:12}}>Actualiza cuando consultes el saldo real en cada plataforma.</div>
+        <div className="r2">
+          <div>
+            <label className="fl">Saldo Vinted actual (€)</label>
+            <div style={{display:"flex",gap:8}}><input className="fi" type="number" placeholder={f(caja.vinted)} value={adjV} onChange={e=>setAdjV(e.target.value)}/><button className="btn bp bsm" onClick={()=>{if(adjV!==""){const v=num(adjV);upd(x=>({...x,caja:{...(x.caja&&!Array.isArray(x.caja)?x.caja:{banco:0,movimientos:[]}),vinted:v}}));setAdjV("");}}}>OK</button></div>
+          </div>
+          <div>
+            <label className="fl">Saldo banco actual (€)</label>
+            <div style={{display:"flex",gap:8}}><input className="fi" type="number" placeholder={f(caja.banco)} value={adjB} onChange={e=>setAdjB(e.target.value)}/><button className="btn bp bsm" onClick={()=>{if(adjB!==""){const v=num(adjB);upd(x=>({...x,caja:{...(x.caja&&!Array.isArray(x.caja)?x.caja:{vinted:0,movimientos:[]}),banco:v}}));setAdjB("");}}}>OK</button></div>
+          </div>
+        </div>
+      </div>
       <div className="sec">Registrar movimiento</div>
       <div className="card" style={{marginBottom:14}}>
         <div className="r3">
-          <div className="fg"><label className="fl">Descripción</label><input className="fi" placeholder="ej. Cobro pedido Jordi" value={form.desc} onChange={e=>setForm(v=>({...v,desc:e.target.value}))}/></div>
           <div className="fg"><label className="fl">Tipo</label>
-            <select className="fi" value={form.type} onChange={e=>setForm(v=>({...v,type:e.target.value,cat:e.target.value==="entrada"?"Venta Vinted":"Compra stock"}))}>
-              <option value="entrada">Entrada</option><option value="salida">Salida</option>
+            <select className="fi" value={form.type} onChange={e=>setForm(v=>({...v,type:e.target.value}))}>
+              {Object.entries(tipos).map(([k,t])=><option key={k} value={k}>{t.label}</option>)}
             </select>
           </div>
-          <div className="fg"><label className="fl">Categoría</label>
-            <select className="fi" value={form.cat} onChange={e=>setForm(v=>({...v,cat:e.target.value}))}>
-              {(form.type==="entrada"?CI:CO).map(c=><option key={c}>{c}</option>)}
-            </select>
-          </div>
-        </div>
-        <div className="r2">
+          <div className="fg"><label className="fl">Descripción</label><input className="fi" placeholder="ej. Retirada semanal" value={form.desc} onChange={e=>setForm(v=>({...v,desc:e.target.value}))}/></div>
           <div className="fg"><label className="fl">Importe (€)</label><input className="fi" type="number" placeholder="0.00" value={form.amount} onChange={e=>setForm(v=>({...v,amount:e.target.value}))}/></div>
-          <div className="fg"><label className="fl">Fecha</label><input className="fi" type="date" value={form.date} onChange={e=>setForm(v=>({...v,date:e.target.value}))}/></div>
         </div>
-        <button className="btn bp" onClick={add}>Registrar</button>
+        <div className="fg" style={{maxWidth:200}}>
+          <label className="fl">Fecha</label>
+          <input className="fi" type="date" value={form.date} onChange={e=>setForm(v=>({...v,date:e.target.value}))}/>
+        </div>
+        <button className="btn bp" onClick={reg}>Registrar</button>
       </div>
-      <div className="sec">Movimientos</div>
-      <div className="card"><div className="tw">{caja.length===0?<div className="empty">Sin movimientos</div>:
-        <table className="tbl"><thead><tr><th>Fecha</th><th>Descripción</th><th>Categoría</th><th>Tipo</th><th>Importe</th><th>Saldo</th><th></th></tr></thead>
-        <tbody>{(()=>{let s=0;return [...caja].reverse().map(c=>{s+=c.type==="entrada"?num(c.amount):-num(c.amount);return <tr key={c.id}>
-          <td style={{color:"#86868b"}}>{fd(c.date)}</td>
-          <td style={{fontWeight:600}}>{c.desc}</td>
-          <td><span className="tag">{c.cat}</span></td>
-          <td><span className={"badge "+(c.type==="entrada"?"bgg":"bgr")}>{c.type==="entrada"?"Entrada":"Salida"}</span></td>
-          <td style={{color:c.type==="entrada"?"#34c759":"#ff3b30",fontWeight:600}}>{c.type==="entrada"?"+":"-"}{f(c.amount)}</td>
-          <td style={{color:s>=0?"#34c759":"#ff3b30",fontWeight:600}}>{f(s)}</td>
-          <td><button className="bd" onClick={()=>upd(x=>({...x,caja:(x.caja||[]).filter(v=>v.id!==c.id)}))}>Eliminar</button></td>
-        </tr>;})})()}</tbody></table>}
+      <div className="sec">Historial</div>
+      <div className="card"><div className="tw">
+        {movs.length===0?<div className="empty">Sin movimientos</div>:
+        <table className="tbl">
+          <thead><tr><th>Fecha</th><th>Descripción</th><th>Tipo</th><th>Importe</th><th></th></tr></thead>
+          <tbody>{movs.map(m=>(
+            <tr key={m.id}>
+              <td style={{color:"#86868b"}}>{fd(m.date)}</td>
+              <td style={{fontWeight:600}}>{m.desc}</td>
+              <td><span className="tag">{tipos[m.type]?.label||(m.type==="entrada"?"Entrada":m.type==="salida"?"Salida":m.type)}</span>{m.nota&&<span className="badge bga" style={{marginLeft:6}} title="Apunte informativo: no modifica los saldos">Apunte</span>}</td>
+              <td style={{fontWeight:600}}>{f(m.amount)}</td>
+              <td><button className="bd" onClick={()=>upd(x=>({...x,caja:{...(x.caja&&!Array.isArray(x.caja)?x.caja:{vinted:0,banco:0}),movimientos:((x.caja&&x.caja.movimientos)||[]).filter(v=>v.id!==m.id)}}))}>Eliminar</button></td>
+            </tr>
+          ))}</tbody>
+        </table>}
       </div></div>
     </div>
   );
